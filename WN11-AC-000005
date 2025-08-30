@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    This PowerShell script ensures that the maximum size of the Windows Application event log is at least 32768 KB (32 MB).
+    This PowerShell script enforces WN11-AC-000005 by setting Account lockout duration ≥ 15 minutes using net accounts.
 
 .NOTES
     Author          : Anthony Alvarez
