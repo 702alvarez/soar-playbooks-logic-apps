@@ -1,0 +1,141 @@
+<#
+.SYNOPSIS
+    Sets Local Security Policy "Reset account lockout counter after" to at least 15 minutes (WN11-AC-000015), with optional enforcement of non-zero threshold and matching lockout duration.
+.NOTES
+    Author          : Anthony Alvarez
+    LinkedIn        : https://www.linkedin.com/in/anthony-alvar702/
+    GitHub          : github.com/702alvarez 
+    Date Created    : 2025-08-29
+    Last Modified   : 2025-08-29
+    Version         : 1.0
+    CVEs            : N/A
+    Plugin IDs      : N/A
+    STIG-ID         : WN11-AC-000015
+
+.TESTED ON
+    Date(s) Tested  : 2025-08-29
+    Tested By       : Anthony Alvarez
+    Systems Tested  : Windows 11 Pro
+    PowerShell Ver. : 5.1
+
+.USAGE
+    Put any usage instructions here.
+    Example syntax:
+    PS C:\> .\__remediation_template(STIG-ID-WN11-AC-000015).ps1 
+#>
+
+[CmdletBinding()]
+param(
+  [int]$MinMinutes = 15,
+  [switch]$AlsoSetThresholdAndDuration,
+  [int]$MinThreshold = 3,
+  [int]$MinDuration  = 15
+)
+
+function Assert-Admin {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p  = New-Object Security.Principal.WindowsPrincipal($id)
+  if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Run as Administrator." }
+}
+
+function Get-SeceditPath {
+  $p = Join-Path $env:SystemRoot 'System32\secedit.exe'
+  if (-not (Test-Path $p)) { throw "secedit.exe not found." }
+  $p
+}
+
+function Export-LocalSecPol {
+  param([string]$OutPath)
+  $secedit = Get-SeceditPath
+  & $secedit /export /cfg $OutPath /areas SECURITYPOLICY | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutPath)) { throw "Failed to export Local Security Policy." }
+}
+
+function Import-LocalSecPol {
+  param([string]$CfgPath)
+  $secedit = Get-SeceditPath
+  $db = Join-Path $env:WINDIR 'security\local.sdb'
+  & $secedit /configure /db $db /cfg $CfgPath /areas SECURITYPOLICY /quiet | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed to apply Local Security Policy." }
+}
+
+function Set-IniValue {
+  param(
+    [string[]]$Lines,
+    [string]$Section,
+    [string]$Key,
+    [string]$Value
+  )
+  $secStart = ($Lines | Select-String -SimpleMatch "[$Section]" | Select-Object -First 1).LineNumber
+  if (-not $secStart) {
+    $Lines += ''
+    $Lines += "[$Section]"
+    $secStart = $Lines.Count
+  }
+  $nextSec = $null
+  for ($j = $secStart; $j -lt $Lines.Count; $j++) {
+    if ($j -ne $secStart -and $Lines[$j] -match '^\s*\[.+\]\s*$') { $nextSec = $j; break }
+  }
+  $rangeEnd = if ($nextSec) { $nextSec - 1 } else { $Lines.Count - 1 }
+  $keyRegex = "^\s*{0}\s*=" -f [regex]::Escape($Key)
+  $keyLine = $null
+  for ($k = $secStart; $k -le $rangeEnd; $k++) {
+    if ($Lines[$k] -match $keyRegex) { $keyLine = $k; break }
+  }
+  $newLine = "{0} = {1}" -f $Key, $Value
+  if ($keyLine -ne $null) {
+    $Lines[$keyLine] = $newLine
+  } else {
+    $insertAt = $secStart
+    $Lines = $Lines[0..$insertAt] + $newLine + $Lines[($insertAt+1)..($Lines.Count-1)]
+  }
+  ,$Lines
+}
+
+try {
+  Assert-Admin
+  if ($MinMinutes -lt 15) { $MinMinutes = 15 }
+  if ($AlsoSetThresholdAndDuration) {
+    if ($MinThreshold -lt 1) { $MinThreshold = 1 }
+    if ($MinDuration  -lt 15) { $MinDuration  = 15 }
+  }
+
+  $tmp = Join-Path $env:TEMP ("secpol_export_{0}.inf" -f ([guid]::NewGuid()))
+  Export-LocalSecPol -OutPath $tmp
+  $lines = Get-Content -LiteralPath $tmp -Encoding Unicode
+
+  $curReset = (($lines | Select-String -Pattern '^\s*ResetLockoutCount\s*=\s*(\d+)\s*$' | Select-Object -Last 1).Matches.Groups[1].Value) -as [int]
+  if (-not $curReset) { $curReset = 0 }
+  $newReset = [Math]::Max($curReset, $MinMinutes)
+  $lines = Set-IniValue -Lines $lines -Section 'System Access' -Key 'ResetLockoutCount' -Value $newReset
+
+  if ($AlsoSetThresholdAndDuration) {
+    $curThresh = (($lines | Select-String -Pattern '^\s*LockoutBadCount\s*=\s*(\d+)\s*$' | Select-Object -Last 1).Matches.Groups[1].Value) -as [int]
+    if (-not $curThresh -or $curThresh -lt 1) { $curThresh = $MinThreshold }
+    $lines = Set-IniValue -Lines $lines -Section 'System Access' -Key 'LockoutBadCount' -Value $curThresh
+
+    $curDur = (($lines | Select-String -Pattern '^\s*LockoutDuration\s*=\s*(\d+)\s*$' | Select-Object -Last 1).Matches.Groups[1].Value) -as [int]
+    if (-not $curDur) { $curDur = 0 }
+    $newDur = [Math]::Max($curDur, $MinDuration)
+    $lines = Set-IniValue -Lines $lines -Section 'System Access' -Key 'LockoutDuration' -Value $newDur
+  }
+
+  $mod = Join-Path $env:TEMP ("secpol_modified_{0}.inf" -f ([guid]::NewGuid()))
+  Set-Content -LiteralPath $mod -Value $lines -Encoding Unicode
+  Import-LocalSecPol -CfgPath $mod
+
+  $verify = Join-Path $env:TEMP ("secpol_verify_{0}.inf" -f ([guid]::NewGuid()))
+  Export-LocalSecPol -OutPath $verify
+  $v = Get-Content -LiteralPath $verify -Encoding Unicode
+
+  $finalReset = (($v | Select-String -Pattern '^\s*ResetLockoutCount\s*=\s*(\d+)\s*$' | Select-Object -Last 1).Matches.Groups[1].Value) -as [int]
+  if (-not $finalReset -or $finalReset -lt 15) { throw "Failed to set ResetLockoutCount ≥ 15." }
+
+  try { gpupdate /target:computer /force | Out-Null } catch {}
+  Write-Output "WN11-AC-000015: COMPLIANT (ResetLockoutCount=$finalReset)."
+} catch {
+  Write-Error $_.Exception.Message
+  exit 1
+}
+
+
