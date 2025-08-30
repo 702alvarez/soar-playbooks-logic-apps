@@ -1,0 +1,92 @@
+<#
+.SYNOPSIS
+    Clears the "Password never expires" flag on all local user accounts (WN11-00-000090), with optional exclusions and verification output.
+
+.NOTES
+    Author          : Anthony Alvarez
+    LinkedIn        : https://www.linkedin.com/in/anthony-alvar702/
+    GitHub          : github.com/702alvarez 
+    Date Created    : 2025-08-29
+    Last Modified   : 2025-08-29
+    Version         : 1.0
+    CVEs            : N/A
+    Plugin IDs      : N/A
+    STIG-ID         : WN11-00-000090
+
+.TESTED ON
+    Date(s) Tested  : 2025-08-29
+    Tested By       : Anthony Alvarez
+    Systems Tested  : Windows 11 Pro
+    PowerShell Ver. : 5.1
+
+.USAGE
+    Put any usage instructions here.
+    Example syntax:
+    PS C:\> .\__remediation_template(STIG-ID-WN11-00-000090).ps1 
+#>
+
+[CmdletBinding(SupportsShouldProcess=$true)]
+param(
+  [string[]]$ExcludeAccounts = @(),   # e.g. @('svc_sql','lab_skip')
+  [switch]$IncludeDisabled             # also clear flag on disabled local users
+)
+
+function Assert-Admin {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p  = New-Object Security.Principal.WindowsPrincipal($id)
+  if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Run as Administrator."
+  }
+}
+
+try {
+  Assert-Admin
+
+  # Ensure LocalAccounts module is available (Windows PowerShell 5.1+)
+  if (-not (Get-Module -ListAvailable -Name Microsoft.PowerShell.LocalAccounts)) {
+    throw "Microsoft.PowerShell.LocalAccounts module not found. Run in Windows PowerShell on Windows 10/11."
+  }
+  Import-Module Microsoft.PowerShell.LocalAccounts -ErrorAction Stop
+
+  # Gather targets
+  $users = Get-LocalUser | Where-Object {
+    $_.PasswordNeverExpires -eq $true -and
+    ($IncludeDisabled.IsPresent -or $_.Enabled) -and
+    ($ExcludeAccounts -notcontains $_.Name)
+  }
+
+  if (-not $users) {
+    Write-Output "WN11-00-000090: COMPLIANT (no local users with 'Password never expires' set)."
+    return
+  }
+
+  foreach ($u in $users) {
+    if ($PSCmdlet.ShouldProcess($u.Name, "Clear PasswordNeverExpires")) {
+      try {
+        Set-LocalUser -Name $u.Name -PasswordNeverExpires $false -ErrorAction Stop
+        Write-Output ("Cleared 'Password never expires' for: {0}" -f $u.Name)
+      } catch {
+        Write-Warning ("Failed to update {0}: {1}" -f $u.Name, $_.Exception.Message)
+      }
+    }
+  }
+
+  # Verify
+  $remaining = Get-LocalUser | Where-Object {
+    $_.PasswordNeverExpires -eq $true -and
+    ($IncludeDisabled.IsPresent -or $_.Enabled) -and
+    ($ExcludeAccounts -notcontains $_.Name)
+  }
+
+  if ($remaining) {
+    Write-Warning "WN11-00-000090: NOT FULLY COMPLIANT. Remaining accounts with 'Password never expires' set:"
+    $remaining | Select-Object Name, Enabled, PasswordNeverExpires | Format-Table -AutoSize
+    exit 1
+  } else {
+    Write-Output "WN11-00-000090: COMPLIANT (cleared on all applicable local accounts)."
+  }
+
+} catch {
+  Write-Error $_.Exception.Message
+  exit 1
+}
